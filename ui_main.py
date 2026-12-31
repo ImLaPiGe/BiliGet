@@ -231,6 +231,24 @@ class Signals(QObject):
     progress = Signal(int, int)
 
 
+class EnvWorker(QRunnable):
+    """后台检测登录状态（nav 接口），避免在 GUI 线程同步请求网络卡住界面。"""
+
+    def __init__(self, cookie: str, seq: int):
+        super().__init__()
+        self.cookie = cookie
+        self.seq = seq
+        self.signals = Signals()
+
+    def run(self):
+        try:
+            path = None if self.cookie == "__none__" else resolve_cookie(self.cookie)
+            nav = BiliClient(path).nav()
+        except Exception as exc:  # noqa: BLE001
+            nav = {"ok": False, "error": str(exc)}
+        self.signals.done.emit({"seq": self.seq, "nav": nav})
+
+
 class ResolveWorker(QRunnable):
     """在工作线程里解析链接，避免界面卡死。
 
@@ -313,7 +331,7 @@ class SeasonWorker(QRunnable):
                     time.sleep(0.35)  # 多个合集之间稍作停顿
 
             if not merged:
-                self.signals.failed.emit("合集展开失败：" + "；".join(errors[:3]) or "没有取到条目")
+                self.signals.failed.emit("合集展开失败：" + ("；".join(errors[:3]) or "没有取到条目"))
                 return
 
             title = "合集展开 · " + " + ".join(titles[:3])
@@ -556,6 +574,7 @@ class MainWindow(QMainWindow):
         self.manager.load_saved()
         self._row_task_id: dict[int, str] = {}
         self._row_ids: list[str] = []
+        self._env_seq = 0
 
         self._build_ui()
         self._refresh_env()
@@ -649,7 +668,8 @@ class MainWindow(QMainWindow):
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("按标题筛选…")
         self.filter.setClearButtonEnabled(True)
-        self.filter.textChanged.connect(self.refresh_items)
+        # 用 lambda 忽略 textChanged 的字符串参数，否则它会被传进 refresh_items(select_all)
+        self.filter.textChanged.connect(lambda _text: self.refresh_items())
         bar.addWidget(self.filter, 1)
         self.lbl_sel = QLabel("已选 0 / 0")
         self.lbl_sel.setProperty("role", "count")
@@ -886,16 +906,27 @@ class MainWindow(QMainWindow):
 
     # ---------------- 环境 ----------------
     def _refresh_env(self):
-        cookie = self.cmb_cookie.currentData()
-        path = None if cookie == "__none__" else resolve_cookie(cookie or "")
-        nav = BiliClient(path).nav() if True else {}
+        """异步刷新顶栏登录状态 / ffmpeg / Python 信息（不阻塞 GUI）。"""
+        self._env_seq = getattr(self, "_env_seq", 0) + 1
+        seq = self._env_seq
+        cookie = self.cmb_cookie.currentData() or ""
+        ff = "ffmpeg 就绪" if find_ffmpeg() != "ffmpeg" else "⚠ ffmpeg 未找到"
+        self.lbl_env.setStyleSheet(f"color:{TEXT_DIM};")
+        self.lbl_env.setText(f"检测登录状态…　·　{ff}　·　Python {sys.version.split()[0]}")
+        w = EnvWorker(cookie, seq)
+        w.signals.done.connect(self._apply_env)
+        self.pool.start(w)
+
+    def _apply_env(self, result: dict):
+        if not isinstance(result, dict) or result.get("seq") != getattr(self, "_env_seq", None):
+            return  # 已发起更新的检测，丢弃过期结果
+        nav = result.get("nav") or {}
         login = (f"已登录 · {nav.get('uname')}" + ("（大会员）" if nav.get("vip") else "")
                  if nav.get("ok") else "未登录（最高 720P）")
         ff = "ffmpeg 就绪" if find_ffmpeg() != "ffmpeg" else "⚠ ffmpeg 未找到"
         self.lbl_env.setText(f"{login}　·　{ff}　·　Python {sys.version.split()[0]}")
         self.lbl_env.setStyleSheet(
-            f"color:{SUCCESS};" if nav.get("ok")
-            else f"color:{WARN};")
+            f"color:{SUCCESS};" if nav.get("ok") else f"color:{WARN};")
 
     # ---------------- 解析 ----------------
     def on_resolve(self):
@@ -1031,6 +1062,9 @@ class MainWindow(QMainWindow):
 
     # ---------------- 条目列表 ----------------
     def refresh_items(self, select_all: bool = False):
+        if select_all:
+            for it in self.items:
+                it["checked"] = bool(it.get("valid", True))
         kw = self.filter.text().strip().lower()
         self.tbl_items.blockSignals(True)
         self.tbl_items.setRowCount(0)
@@ -1041,7 +1075,8 @@ class MainWindow(QMainWindow):
             chk = QTableWidgetItem()
             chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
             valid = it.get("valid", True)
-            checked = select_all and valid
+            # 勾选状态保存在 self.items 里，筛选 / 重建表格都不会丢
+            checked = bool(valid and it.get("checked"))
             chk.setCheckState(Qt.Checked if checked else Qt.Unchecked)
             chk.setData(Qt.UserRole, idx)
             self.tbl_items.setItem(r, 0, chk)
@@ -1064,21 +1099,29 @@ class MainWindow(QMainWindow):
         self.update_sel_label()
 
     def _checked_indices(self) -> set[int]:
-        out = set()
-        for r in range(self.tbl_items.rowCount()):
-            it = self.tbl_items.item(r, 0)
-            if it and it.checkState() == Qt.Checked:
-                out.add(it.data(Qt.UserRole))
-        return out
+        # 以 self.items 中的勾选标记为准：筛选隐藏的行也保持勾选
+        return {i for i, it in enumerate(self.items)
+                if it.get("checked") and it.get("valid", True)}
 
     def update_sel_label(self):
         total = len(self.items)
         n = len(self._checked_indices())
         self.lbl_sel.setText(f"已选 {n} / {total}")
+        # 全选框只反映当前筛选后可见的有效行
+        visible_valid: list[int] = []
+        for r in range(self.tbl_items.rowCount()):
+            cell = self.tbl_items.item(r, 0)
+            if not cell:
+                continue
+            idx = cell.data(Qt.UserRole)
+            if isinstance(idx, int) and 0 <= idx < len(self.items) \
+                    and self.items[idx].get("valid", True):
+                visible_valid.append(idx)
+        checked_visible = sum(1 for idx in visible_valid if self.items[idx].get("checked"))
         self.chk_all.blockSignals(True)
-        if n == 0:
+        if not visible_valid or checked_visible == 0:
             self.chk_all.setCheckState(Qt.Unchecked)
-        elif n == total:
+        elif checked_visible == len(visible_valid):
             self.chk_all.setCheckState(Qt.Checked)
         else:
             self.chk_all.setCheckState(Qt.PartiallyChecked)
@@ -1086,20 +1129,29 @@ class MainWindow(QMainWindow):
 
     def on_item_changed(self, item):
         if item.column() == 0:
+            idx = item.data(Qt.UserRole)
+            if isinstance(idx, int) and 0 <= idx < len(self.items):
+                self.items[idx]["checked"] = item.checkState() == Qt.Checked
             self.update_sel_label()
 
     def on_check_all(self):
-        # 部分选中或未选中 → 全选；已全选 → 全部取消
-        state = Qt.Unchecked if self.chk_all.checkState() == Qt.Checked else Qt.Checked
-        self.tbl_items.blockSignals(True)
+        # 对当前筛选可见的有效行：未全选 → 全选；已全选 → 全部取消
+        cells: list[tuple[QTableWidgetItem, int]] = []
         for r in range(self.tbl_items.rowCount()):
-            it = self.tbl_items.item(r, 0)
-            if not it:
+            cell = self.tbl_items.item(r, 0)
+            if not cell:
                 continue
-            idx = it.data(Qt.UserRole)
-            if not self.items[idx].get("valid", True):
-                continue
-            it.setCheckState(state)
+            idx = cell.data(Qt.UserRole)
+            if isinstance(idx, int) and 0 <= idx < len(self.items) \
+                    and self.items[idx].get("valid", True):
+                cells.append((cell, idx))
+        if not cells:
+            return
+        target = not all(self.items[idx].get("checked") for _, idx in cells)
+        self.tbl_items.blockSignals(True)
+        for cell, idx in cells:
+            self.items[idx]["checked"] = target
+            cell.setCheckState(Qt.Checked if target else Qt.Unchecked)
         self.tbl_items.blockSignals(False)
         self.update_sel_label()
 
@@ -1110,22 +1162,28 @@ class MainWindow(QMainWindow):
             if not it:
                 continue
             idx = it.data(Qt.UserRole)
+            if not isinstance(idx, int) or not (0 <= idx < len(self.items)):
+                continue
             valid = self.items[idx].get("valid", True)
             if not valid:
                 it.setCheckState(Qt.Unchecked)
                 continue
-            it.setCheckState(Qt.Checked if pred(it.checkState()) else Qt.Unchecked)
+            cur = Qt.Checked if self.items[idx].get("checked") else Qt.Unchecked
+            new = pred(cur)
+            on = bool(new == Qt.Checked or new is True)
+            self.items[idx]["checked"] = on
+            it.setCheckState(Qt.Checked if on else Qt.Unchecked)
         self.tbl_items.blockSignals(False)
         self.update_sel_label()
 
     def on_invert(self):
-        self._set_all(lambda s: s != Qt.Checked)
+        self._set_all(lambda s: Qt.Unchecked if s == Qt.Checked else Qt.Checked)
 
     def on_valid(self):
-        self._set_all(lambda s: True)
+        self._set_all(lambda s: Qt.Checked)
 
     def on_none(self):
-        self._set_all(lambda s: False)
+        self._set_all(lambda s: Qt.Unchecked)
 
     # ---------------- 目录 ----------------
     def _on_dir_changed(self):
@@ -1198,7 +1256,7 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
 
     # ---------------- 加入队列 ----------------
-    def _sub_for(self, it) -> str:
+    def _sub_for(self, it, picked_items=None) -> str:
         """决定该视频放在哪个子目录。
 
         规则必须**整批一致**：同一批任务绝不能一部分进子目录、一部分留主目录，
@@ -1212,9 +1270,10 @@ class MainWindow(QMainWindow):
 
         if kind == "multi":
             # 批量解析：整批统一用一个目录。
-            # 如果所有条目都来自同一个来源，就用那个来源名；否则用通用名。
-            sources = {(x.get("source") or "").strip()
-                       for x in (self.items or [])}
+            # 只根据实际勾选的那部分条目判断来源；全都来自同一个来源才用来源名，
+            # 否则用通用名（否则只勾一个来源也会落到"批量下载"）。
+            subset = picked_items if picked_items is not None else (self.items or [])
+            sources = {(x.get("source") or "").strip() for x in subset}
             sources.discard("")
             if len(sources) == 1:
                 name = next(iter(sources))
@@ -1291,20 +1350,43 @@ class MainWindow(QMainWindow):
         cookie_path = None if cookie_name == "__none__" else resolve_cookie(cookie_name or "")
 
         allp = self.chk_playlist.isChecked()
+        picked_items = [self.items[i] for i in sorted(picked)]
+        meta = self.result_meta or {}
         items = []
-        for idx in sorted(picked):
-            it = self.items[idx]
-            url = it.get("url") or f"https://www.bilibili.com/video/{it.get('bvid')}"
-            if it.get("page") and not allp:
-                url = f"https://www.bilibili.com/video/{it.get('bvid')}?p={it['page']}"
-            items.append({
-                "url": url,
-                "title": it.get("title") or "",
-                "sub": self._sub_for(it),
-                "bvid": it.get("bvid") or "",
-                "page": it.get("page") or 0,
-                "duration": it.get("duration") or 0,
-            })
+        seen_bvid: set[str] = set()
+        for it in picked_items:
+            bvid = it.get("bvid") or ""
+            if allp:
+                # 下载全部P：按视频去重，每个视频只建一条 playlist 任务，
+                # 交给 yt-dlp 展开整个分P列表
+                if not bvid or bvid in seen_bvid:
+                    continue
+                seen_bvid.add(bvid)
+                title = it.get("title") or ""
+                if meta.get("kind") == "video" and (meta.get("extra") or {}).get("pages", 0) > 1:
+                    title = meta.get("title") or title
+                items.append({
+                    "url": f"https://www.bilibili.com/video/{bvid}",
+                    "title": title,
+                    "sub": self._sub_for(it, picked_items),
+                    "bvid": bvid,
+                    "page": 0,
+                    "duration": it.get("duration") or 0,
+                    "playlist": True,
+                })
+            else:
+                url = it.get("url") or f"https://www.bilibili.com/video/{bvid}"
+                if it.get("page"):
+                    url = f"https://www.bilibili.com/video/{bvid}?p={it['page']}"
+                items.append({
+                    "url": url,
+                    "title": it.get("title") or "",
+                    "sub": self._sub_for(it, picked_items),
+                    "bvid": bvid,
+                    "page": it.get("page") or 0,
+                    "duration": it.get("duration") or 0,
+                    "playlist": False,
+                })
 
         # 防重复：队列里已有同 bvid+page 的任务就不再加入
         items, dup_in_queue = self.manager.filter_existing(items)
@@ -1429,8 +1511,13 @@ class MainWindow(QMainWindow):
             for tid in ids:
                 self.manager.cancel(tid)
         elif chosen is act_retry:
+            blocked = 0
             for tid in ids:
-                self.manager.retry(tid)
+                if not self.manager.retry(tid):
+                    blocked += 1
+            if blocked:
+                self.statusBar().showMessage(
+                    f"{blocked} 个任务正在下载中，请先取消再重试", 4000)
         elif chosen is act_del:
             for tid in ids:
                 self.manager.remove(tid)
@@ -1462,6 +1549,9 @@ class MainWindow(QMainWindow):
                 self._update_row(i, t)
         finally:
             self.tbl_q.blockSignals(False)
+
+        # 日志刷新独立于可见任务行：当前标签页为空时也要持续显示日志
+        self._flush_logs()
 
         # 标签页上的数量
         for i, (k, label) in enumerate(QUEUE_TABS):
@@ -1540,7 +1630,8 @@ class MainWindow(QMainWindow):
         if action == "cancel":
             self.manager.cancel(tid)
         elif action == "retry":
-            self.manager.retry(tid)
+            if not self.manager.retry(tid):
+                self.statusBar().showMessage("任务正在下载中，请先取消再重试", 3000)
         self._tick()
 
     def _update_row(self, r: int, t: dict):
@@ -1558,7 +1649,7 @@ class MainWindow(QMainWindow):
             if status in ("done", "skipped"):
                 pct = 1000
             pb.setValue(pct)
-            pb.setFormat(f"{(t.get('progress') or 0) * 100:.1f}%")
+            pb.setFormat(f"{pct / 10:.1f}%")
             # 只在状态变化时重设样式，避免每帧刷新造成开销
             if getattr(pb, "_tone", None) != status:
                 pb._tone = status
@@ -1589,7 +1680,7 @@ class MainWindow(QMainWindow):
                            if (t.get("total") or 0) > 0 else "--")
                 sz.setToolTip("")
 
-        # 日志
+    def _flush_logs(self):
         r2 = self.manager.logs_since(self._log_seq)
         if r2["items"]:
             self._log_seq = r2["seq"]
@@ -1608,7 +1699,8 @@ class MainWindow(QMainWindow):
             if r != QMessageBox.Yes:
                 ev.ignore()
                 return
-            self.manager.pause()
+            # 必须真正结束 yt-dlp / ffmpeg 子进程，否则退出后它们会变成孤儿继续写文件
+            self.manager.pause_and_stop_children()
         self.manager._save_at = 0
         self.manager._maybe_save()
         ev.accept()

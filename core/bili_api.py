@@ -109,7 +109,9 @@ class BiliClient:
                         last = "访问权限不足（code -403），可能需要 cookies 或稍后重试"
                     time.sleep(2 * (attempt + 1))
                     if wbi:
-                        params = self.sign(dict(params or {}))
+                        # 必须基于未签名的原始参数重新签名：params 里已带有上一次的
+                        # w_rid，若拿它再签一次，旧 w_rid 会参与 md5 导致签名永远不匹配
+                        params = self.sign(dict(raw_params))
                     continue
                 if code == -352:
                     last = f"风控校验失败（code -352）：{data.get('message')}"
@@ -440,11 +442,22 @@ def parse_target(raw: str, client: BiliClient | None = None) -> dict:
         if m:
             return {"kind": "video", "aid": int(m.group(1))}
 
+    # 新版合集/系列链接：space.bilibili.com/{mid}/lists/{sid}?type=season|series
+    m = re.search(r"/(\d+)/lists/(\d+)", path)
+    if m:
+        mid, sid = int(m.group(1)), int(m.group(2))
+        typ = str((qs.get("type") or ["season"])[0]).lower()
+        if typ == "series":
+            return {"kind": "series", "series_id": sid, "mid": mid}
+        return {"kind": "season", "season_id": sid, "mid": mid}
+
     # 收藏夹
     if "favlist" in path or "favlist" in text:
         media_id = (qs.get("fid") or qs.get("media_id") or [None])[0]
         mid = _mid_from_path(path)
         if media_id:
+            if not str(media_id).isdigit():
+                raise BiliError(f"链接里的收藏夹 fid 不是有效数字：{media_id}")
             return {"kind": "favlist", "media_id": int(media_id), "mid": mid}
         if mid:
             return {"kind": "favlist", "media_id": None, "mid": mid}
@@ -454,11 +467,15 @@ def parse_target(raw: str, client: BiliClient | None = None) -> dict:
         sid = (qs.get("sid") or qs.get("season_id") or [None])[0]
         mid = (qs.get("mid") or [None])[0] or _mid_from_path(path)
         if sid and mid:
+            if not str(sid).isdigit() or not str(mid).isdigit():
+                raise BiliError("合集链接里的 sid / mid 不是有效数字")
             return {"kind": "season", "season_id": int(sid), "mid": int(mid)}
     if "seriesdetail" in path:
         sid = (qs.get("sid") or qs.get("series_id") or [None])[0]
         mid = (qs.get("mid") or [None])[0] or _mid_from_path(path)
         if sid and mid:
+            if not str(sid).isdigit() or not str(mid).isdigit():
+                raise BiliError("系列链接里的 sid / mid 不是有效数字")
             return {"kind": "series", "series_id": int(sid), "mid": int(mid)}
 
     # 视频页（含 ?p= 分P、?sid= 属于某合集）

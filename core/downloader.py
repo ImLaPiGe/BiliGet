@@ -95,9 +95,11 @@ class Task:
 
     def public(self) -> dict:
         d = asdict(self)
-        for k in ("_acc", "_cur_total", "_last_fid", "_stream_frac", "_requeued"):
+        for k in ("_acc", "_cur_total", "_last_fid", "_stream_frac", "_requeued", "_proc"):
             d.pop(k, None)
         d["status_label"] = STATUS_LABEL.get(self.status, self.status)
+        # options 是动态属性（不在 dataclass 字段里），必须显式带上，否则重启后丢失
+        d["options"] = dict(getattr(self, "options", {}) or {})
         return d
 
 
@@ -115,6 +117,8 @@ class DownloadManager:
         self.cond = threading.Condition(self.lock)
         self.tasks: dict[str, Task] = {}
         self.procs: dict[str, subprocess.Popen] = {}
+        # 每个任务当前 proc 所属的运行令牌：旧 worker 收尾时不能误删新进程的句柄
+        self._proc_token: dict[str, object] = {}
         self.running = False
         self.active = 0
         self.workers: list[threading.Thread] = []
@@ -122,6 +126,7 @@ class DownloadManager:
         self.logs: deque = deque(maxlen=800)
         self._log_seq = 0
         self._save_at = 0.0
+        self._save_lock = threading.Lock()
 
         # 低速自动暂停
         self._watchdog: threading.Thread | None = None
@@ -259,9 +264,6 @@ class DownloadManager:
 
         with self.lock:
             targets = [t.id for t in self.tasks.values() if t.status == "running"]
-            # 记录每个任务已下载到的位置，休息后从断点继续（避免 416）
-            offsets = {tid: (self.tasks[tid]._acc + self.tasks[tid].got,)
-                       for tid in targets if tid in self.tasks}
         self.pause()
         for tid in targets:
             self._requeue_running(tid, keep_progress=True)
@@ -295,14 +297,16 @@ class DownloadManager:
                 t._requeued = True
                 t.speed = 0.0
                 t.eta = 0
+                t._acc = 0
+                t._cur_total = 0
+                t._last_fid = ""
                 if not keep_progress:
                     t.progress = 0.0
                     t.got = 0
                     t.total = 0
-                t._acc = 0
-                t._cur_total = 0
-                t._last_fid = ""
-                t._stream_frac = 0.0
+                    t._stream_frac = 0.0
+                # keep_progress=True 时保留 _stream_frac 作为进度下限，
+                # 续传后的百分比只增不减，不会回到 0
             self._bump()
         if proc:
             self._kill(proc)
@@ -312,6 +316,28 @@ class DownloadManager:
             self.running = False
             self.cond.notify_all()
         self.log("队列已暂停（进行中的任务会继续完成）")
+
+    def pause_and_stop_children(self) -> None:
+        """退出程序时调用：暂停队列并终止所有正在运行的 yt-dlp 子进程。
+
+        运行中的任务会被放回 queued（不标记失败/取消），下次启动可继续。
+        """
+        procs = []
+        with self.lock:
+            self.running = False
+            for tid, t in self.tasks.items():
+                if t.status == "running":
+                    t.status = "queued"
+                    t._requeued = True
+                    t.speed = 0.0
+                    t.eta = 0
+                    proc = self.procs.get(tid)
+                    if proc is not None:
+                        procs.append(proc)
+            self.cond.notify_all()
+            self._bump()
+        for proc in procs:
+            self._kill(proc)
 
     def cancel(self, task_id: str) -> None:
         with self.lock:
@@ -327,11 +353,15 @@ class DownloadManager:
             self._kill(proc)
         self.log(f"已取消：{t.title if t else task_id}")
 
-    def retry(self, task_id: str) -> None:
+    def retry(self, task_id: str) -> bool:
+        """重新排队一个失败/完成的任务。运行中的任务必须先取消，不能直接重试，
+        否则旧进程还在写同一个文件，新进程又起来会冲突。返回是否成功。"""
         with self.lock:
             t = self.tasks.get(task_id)
             if not t:
-                return
+                return False
+            if t.status == "running":
+                return False
             t.status = "queued"
             t.progress = 0.0
             t.error = ""
@@ -343,20 +373,25 @@ class DownloadManager:
             t._cur_total = 0
             t._last_fid = ""
             t._stream_frac = 0.0
+            t._requeued = False
             t.attempts = 0
             t.started = 0.0
             t.finished = 0.0
             self._bump()
         self.start()
+        return True
 
     def remove(self, task_id: str) -> None:
+        proc = None
         with self.lock:
             t = self.tasks.pop(task_id, None)
-            if t and t.status == "running":
+            if t and t.status in ("running", "queued"):
+                t.status = "canceled"
+            if t and t.status == "canceled":
                 proc = self.procs.get(task_id)
-                if proc:
-                    self._kill(proc)
             self._bump()
+        if proc:
+            self._kill(proc)
 
     def clear(self, which: str = "finished") -> int:
         with self.lock:
@@ -472,16 +507,21 @@ class DownloadManager:
     # ---------------- 持久化 ----------------
     def _maybe_save(self) -> None:
         now = time.time()
-        if now - self._save_at < 2.0:
-            return
-        self._save_at = now
-        try:
+        with self.lock:
+            if now - self._save_at < 2.0:
+                return
+            self._save_at = now
             data = [t.public() for t in self.tasks.values()
                     if t.status in ("queued", "running", "failed")]
-            (self.data_dir / "queue.json").write_text(
-                json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        except OSError:
-            pass
+        with self._save_lock:
+            p = self.data_dir / "queue.json"
+            try:
+                tmp = self.data_dir / "queue.json.tmp"
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                               encoding="utf-8")
+                os.replace(tmp, p)
+            except OSError:
+                pass
 
     def load_saved(self) -> int:
         p = self.data_dir / "queue.json"
@@ -504,7 +544,21 @@ class DownloadManager:
                     playlist=bool(r.get("playlist", False)),
                     entries=int(r.get("entries") or 0),
                 )
-                t.status = "queued" if r.get("status") == "running" else "queued"
+                # 上次运行时正在下载的任务恢复为排队；失败的保留失败状态与错误信息
+                status = r.get("status")
+                if status == "failed":
+                    t.status = "failed"
+                else:
+                    t.status = "queued"
+                t.error = r.get("error") or ""
+                try:
+                    t.progress = float(r.get("progress") or 0)
+                    t.got = int(r.get("got") or 0)
+                    t.total = int(r.get("total") or 0)
+                    t.attempts = int(r.get("attempts") or 0)
+                except (TypeError, ValueError):
+                    pass
+                t.options = dict(r.get("options") or {})  # type: ignore[attr-defined]
                 self.tasks[t.id] = t
                 n += 1
         return n
@@ -545,8 +599,9 @@ class DownloadManager:
                 task.attempts += 1
                 self.active += 1
                 self._bump()
+            token = object()
             try:
-                self._run(task)
+                self._run(task, token)
             except Exception as exc:  # noqa: BLE001
                 with self.lock:
                     task.status = "failed"
@@ -556,11 +611,14 @@ class DownloadManager:
             finally:
                 with self.lock:
                     self.active = max(0, self.active - 1)
-                    self.procs.pop(task.id, None)
+                    # 只清理本次运行注册的进程句柄，避免旧 worker 误删重试后的新进程
+                    if self._proc_token.get(task.id) is token:
+                        self._proc_token.pop(task.id, None)
+                        self.procs.pop(task.id, None)
                     self._bump()
 
     # ---------------- 执行单个任务 ----------------
-    def _run(self, task: Task) -> None:
+    def _run(self, task: Task, token: object = None) -> None:
         cfg = dict(self.settings())
         cfg.update(getattr(task, "options", {}) or {})
         outdir = Path(cfg.get("download_dir") or ".")
@@ -598,8 +656,25 @@ class DownloadManager:
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             env=env, creationflags=CREATE_NO_WINDOW,
         )
+        # 注册进程前先复核任务状态：在 Popen 完成前用户可能已经取消/删除任务，
+        # 或者低速冷却已经把它放回队列。此时不能让进程继续跑，必须立即终止。
         with self.lock:
-            self.procs[task.id] = proc
+            abort = (bool(task._requeued)
+                     or task.status == "canceled"
+                     or task.id not in self.tasks)
+            if not abort:
+                self.procs[task.id] = proc
+                if token is not None:
+                    self._proc_token[task.id] = token
+        if abort:
+            if task._requeued:
+                task._requeued = False
+            self._kill(proc)
+            try:
+                proc.stdout and proc.stdout.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return
 
         tail: deque[str] = deque(maxlen=12)
         try:
@@ -651,7 +726,7 @@ class DownloadManager:
             if task._requeued:
                 task._requeued = False
                 return
-            canceled = task.status == "canceled"
+            canceled = task.status == "canceled" or task.id not in self.tasks
         if canceled:
             return
         if rc == 0:
@@ -845,13 +920,14 @@ def _cleanup_fragments(outdir: Path, bvid: str, page: int = 0) -> int:
         return 0
     page = int(page or 0)
     if page > 0:
-        # 精确到分P：只匹配 [BVxxx_pN]
-        tag_re = re.compile(rf"\[{re.escape(bvid)}_p{page}\]")
-        allow_plain = page == 1
+        # 精确到分P：只匹配 [BVxxx_pN]；第 1 集同时兼容单P/多P命名 [BVxxx]
+        if page == 1:
+            tag_re = re.compile(rf"\[{re.escape(bvid)}(?:_p1)?\]")
+        else:
+            tag_re = re.compile(rf"\[{re.escape(bvid)}_p{page}\]")
     else:
         # 不知道分P：保守起见只清 [BVxxx]（单P）的碎片，不碰 _pN
         tag_re = re.compile(rf"\[{re.escape(bvid)}\]")
-        allow_plain = True
 
     n = 0
     for cand in outdir.iterdir():
@@ -926,8 +1002,9 @@ def _find_existing(outdir: Path, bvid: str, page: int = 0) -> Path | None:
             if page == 1 and f"[{bvid}]" in name:
                 return cand
         else:
-            # 不知道分P（合集/收藏夹条目没页码）：接受该 bvid 任意成品
+            # 不知道分P（合集/收藏夹条目没页码）：只认单P成品 [BVxxx] 或第一集 [BVxxx_p1]，
+            # 不能因为任意一集（比如只下过 p5）就判定整条视频已经下过
             if (f"[{bvid}]" in name
-                    or re.search(rf"\[{re.escape(bvid)}_p\d+\]", name)):
+                    or f"[{bvid}_p1]" in name):
                 return cand
     return None
