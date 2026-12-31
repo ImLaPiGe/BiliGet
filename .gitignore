@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# 运行时数据（设置 / 队列 / 登录 cookies）
+data/
+
+# 下载目录与视频文件
+downloads/
+*.mp4
+*.flv
+*.m4a
+*.part
+.biliget-archive.txt
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
