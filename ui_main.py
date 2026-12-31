@@ -95,14 +95,16 @@ def fmt_dur(sec) -> str:
 
 def find_ffmpeg() -> str:
     import shutil
+    # 冻结版优先用打包进 exe 的 ffmpeg，保证“开箱即用”且版本一致
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        for p in (Path(meipass) / "ffmpeg.exe", Path(meipass) / "bin" / "ffmpeg.exe"):
+            if p.exists():
+                return str(p)
     found = shutil.which("ffmpeg")
     if found:
         return found
-    cands: list[Path] = []
-    meipass = getattr(sys, "_MEIPASS", "")
-    if meipass:
-        cands += [Path(meipass) / "ffmpeg.exe", Path(meipass) / "bin" / "ffmpeg.exe"]
-    cands += [
+    cands: list[Path] = [
         HERE / "ffmpeg.exe", HERE / "bin" / "ffmpeg.exe",
         Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
         Path(r"C:\ffmpeg\bin\ffmpeg.exe"),

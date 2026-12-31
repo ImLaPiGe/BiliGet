@@ -23,14 +23,14 @@
 ## 环境要求
 
 - Python 3.9+
-- [ffmpeg](https://ffmpeg.org/)（需在 `PATH` 中，或放到项目目录下的 `ffmpeg.exe`）
+- [ffmpeg](https://ffmpeg.org/)（源码运行时需在 `PATH` 中，或放到项目目录下的 `ffmpeg.exe`；Windows 单文件版已内置，可忽略）
 - Python 依赖见 `requirements.txt`：`PySide6`、`yt-dlp`、`requests`
 
 ## 快速开始
 
 ### 直接下载 Windows 版
 
-到 [Releases](https://github.com/ImLaPiGe/BiliGet/releases) 下载 `BiliGet.exe`（单文件，约 60 MB，不内置 ffmpeg）。本机需有 `ffmpeg.exe`（在 `PATH` 中，或放到 exe 同目录）；首次运行数据保存在 `%LOCALAPPDATA%\BiliGet`。
+到 [Releases](https://github.com/ImLaPiGe/BiliGet/releases) 下载 `BiliGet.exe`（单文件，约 137 MB，**已内置 FFmpeg / ffprobe**，无需另装）。首次运行数据保存在 `%LOCALAPPDATA%\BiliGet`。
 
 ### 从源码运行
 
@@ -51,7 +51,9 @@ Windows 下也可以直接**双击 `启动.bat`**：没有控制台窗口，首�
 .\build_exe.ps1
 ```
 
-生成 `dist\BiliGet.exe`（单文件，不含 ffmpeg；需要本机有 ffmpeg 或把 `ffmpeg.exe` 放同目录）。冻结版数据保存在 `%LOCALAPPDATA%\BiliGet`，不会写进临时目录。
+生成 `dist\BiliGet.exe`（单文件，约 137 MB，内置 `ffmpeg.exe` / `ffprobe.exe`）。构建脚本首次会把 FFmpeg essentials 静态版下载到 `.cache\ffmpeg\`（约 114 MB 压缩包，不入库）；也可以 `.\build_exe.ps1 -FfmpegDir D:\ffmpeg\bin` 指定本地已有的 `ffmpeg.exe` / `ffprobe.exe`。冻结版数据保存在 `%LOCALAPPDATA%\BiliGet`，不会写进临时目录。
+
+内置的 FFmpeg 采用 GPLv3 许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [LICENSE-FFMPEG.txt](LICENSE-FFMPEG.txt)。
 
 ### 运行测试
 
@@ -103,7 +105,8 @@ python -m unittest discover -s tests -v
 ```
 BiliGet/
 ├── 启动.bat             Windows 一键启动（保持纯 ASCII + CRLF）
-├── build_exe.ps1        PyInstaller 单文件 exe 构建脚本
+├── build_exe.ps1        PyInstaller 单文件 exe 构建脚本（自动下载并内置 FFmpeg）
+├── THIRD_PARTY_NOTICES.md  第三方组件说明（内置 FFmpeg GPLv3）
 ├── bili_gui.py          程序入口（QApplication + 主题 + 主窗口；冻结版含 --run-ytdlp 隐藏入口）
 ├── ui_main.py           主窗口：解析区 / 选择区 / 选项区 / 队列 / 日志 / Cookies 对话框
 ├── theme.py             浅蓝白主题（QSS + 调色板）
