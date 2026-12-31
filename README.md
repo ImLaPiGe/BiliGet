@@ -28,6 +28,12 @@
 
 ## 快速开始
 
+### 直接下载 Windows 版
+
+到 [Releases](https://github.com/ImLaPiGe/BiliGet/releases) 下载 `BiliGet.exe`（单文件，约 60 MB，不内置 ffmpeg）。本机需有 `ffmpeg.exe`（在 `PATH` 中，或放到 exe 同目录）；首次运行数据保存在 `%LOCALAPPDATA%\BiliGet`。
+
+### 从源码运行
+
 ```bash
 git clone https://github.com/ImLaPiGe/BiliGet.git
 cd BiliGet
