@@ -74,9 +74,15 @@ def main() -> int:
     app.setFont(font)
 
     win = MainWindow()
+    win.setWindowIcon(app.windowIcon())
     win.show()
     return app.exec()
 
 
 if __name__ == "__main__":
+    # 冻结版（exe）里 sys.executable 是程序自身：下载器通过这个隐藏入口
+    # 把 yt-dlp 当子进程调用，避免重新拉起 GUI。
+    if len(sys.argv) > 1 and sys.argv[1] == "--run-ytdlp":
+        import yt_dlp  # noqa: PLC0415
+        raise SystemExit(yt_dlp.main(["yt-dlp", *sys.argv[2:]]))
     raise SystemExit(main())

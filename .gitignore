@@ -17,6 +17,11 @@ downloads/
 *.part
 .biliget-archive.txt
 
+# 构建产物
+build/
+dist/
+*.spec
+
 # 编辑器 / 系统
 .vscode/
 .idea/

@@ -50,8 +50,8 @@ QGroupBox {{
     background-color: {CARD};
     border: 1px solid {BORDER};
     border-radius: 10px;
-    margin-top: 14px;
-    padding: 12px 10px 10px 10px;
+    margin-top: 10px;
+    padding: 7px 10px 6px 10px;
     font-weight: 600;
     color: #2B3A55;
 }}
@@ -154,7 +154,7 @@ QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox {{
     background-color: {CARD};
     border: 1px solid {BORDER_STRONG};
     border-radius: 7px;
-    padding: 6px 9px;
+    padding: 4px 8px;
     selection-background-color: {PRIMARY};
     selection-color: #FFFFFF;
 }}
@@ -172,7 +172,7 @@ QComboBox {{
     background-color: {CARD};
     border: 1px solid {BORDER_STRONG};
     border-radius: 7px;
-    padding: 5px 9px;
+    padding: 4px 8px;
     min-height: 18px;
 }}
 QComboBox:hover {{

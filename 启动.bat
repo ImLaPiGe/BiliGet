@@ -16,11 +16,11 @@ if not exist "%PY%" (
     if errorlevel 1 goto :nopython
 )
 
-"%PY%" -c "import PySide6" >nul 2>&1
+"%PY%" -c "import PySide6, yt_dlp, requests" >nul 2>&1
 if errorlevel 1 (
-    echo [2/2] Installing PySide6 ...
-    "%PY%" -m pip install --disable-pip-version-check -q PySide6
-    "%PY%" -c "import PySide6" >nul 2>&1
+    echo [2/2] Installing requirements ...
+    "%PY%" -m pip install --disable-pip-version-check -q -r "%~dp0requirements.txt"
+    "%PY%" -c "import PySide6, yt_dlp, requests" >nul 2>&1
     if errorlevel 1 goto :nodeps
 )
 
@@ -40,8 +40,8 @@ exit /b 1
 
 :nodeps
 echo.
-echo [ERROR] PySide6 install failed. Run manually:
-echo   .venv\Scripts\python.exe -m pip install PySide6
+echo [ERROR] Dependency install failed. Run manually:
+echo   .venv\Scripts\python.exe -m pip install -r requirements.txt
 echo.
 pause
 exit /b 1

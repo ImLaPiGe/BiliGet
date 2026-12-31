@@ -10,17 +10,19 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import (QObject, QRunnable, Qt, QThreadPool, QTimer, Signal)
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import (QByteArray, QObject, QRunnable, Qt, QThreadPool,
+                            QTimer, QUrl, Signal)
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
-    QTabBar, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
-    QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
+    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QSpinBox, QSplitter, QStyle, QSystemTrayIcon, QTabBar, QTableWidget,
+    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QDialog,
+    QDialogButtonBox, QListWidget, QListWidgetItem,
 )
 
 from core.bili_api import (BiliClient, BiliError, resolve, resolve_many,
@@ -29,8 +31,15 @@ from core.downloader import CODECS, QUALITIES, DownloadManager, build_format
 from theme import (BG, BORDER, CARD, DANGER, DANGER_SOFT, PRIMARY, PRIMARY_SOFT,
                    SUCCESS, SUCCESS_SOFT, TEXT, TEXT_DIM, WARN)
 
-HERE = Path(__file__).resolve().parent
-DATA = HERE / "data"
+# 冻结版（PyInstaller exe）：资源在 exe 目录 / _MEIPASS，数据放用户目录，
+# 避免 onefile 每次启动把 data/ 建在临时解压目录里丢失。
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    HERE = Path(sys.executable).resolve().parent
+    DATA = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "BiliGet"
+else:
+    HERE = Path(__file__).resolve().parent
+    DATA = HERE / "data"
 COOKIE_DIR = DATA / "cookies"
 DATA.mkdir(parents=True, exist_ok=True)
 COOKIE_DIR.mkdir(parents=True, exist_ok=True)
@@ -42,6 +51,7 @@ COL_STATUS, COL_TITLE, COL_PROG, COL_SPEED, COL_ETA, COL_SIZE, COL_ACT = range(7
 QUEUE_TABS = [
     ("all", "全部"),
     ("running", "下载中"),
+    ("paused", "已暂停"),
     ("queued", "排队中"),
     ("done", "已完成"),
     ("failed", "失败/取消"),
@@ -54,6 +64,8 @@ def task_in_tab(task: dict, key: str) -> bool:
         return True
     if key == "running":
         return st == "running"
+    if key == "paused":
+        return st == "paused"
     if key == "queued":
         return st == "queued"
     if key == "done":
@@ -86,11 +98,19 @@ def find_ffmpeg() -> str:
     found = shutil.which("ffmpeg")
     if found:
         return found
-    for p in (r"C:\ProgramData\chocolatey\bin\ffmpeg.exe", r"C:\ffmpeg\bin\ffmpeg.exe",
-              str(HERE / "ffmpeg.exe")):
-        if Path(p).exists():
-            return p
-    return "ffmpeg"
+    cands: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        cands += [Path(meipass) / "ffmpeg.exe", Path(meipass) / "bin" / "ffmpeg.exe"]
+    cands += [
+        HERE / "ffmpeg.exe", HERE / "bin" / "ffmpeg.exe",
+        Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
+        Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
+    ]
+    for p in cands:
+        if p.exists():
+            return str(p)
+    return ""
 
 
 def default_dir() -> str:
@@ -132,9 +152,11 @@ def load_settings() -> dict:
 
 def save_settings(cfg: dict) -> None:
     import json
+    p = DATA / "settings.json"
     try:
-        (DATA / "settings.json").write_text(
-            json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = DATA / "settings.json.tmp"
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
     except OSError:
         pass
 
@@ -247,6 +269,23 @@ class EnvWorker(QRunnable):
         except Exception as exc:  # noqa: BLE001
             nav = {"ok": False, "error": str(exc)}
         self.signals.done.emit({"seq": self.seq, "nav": nav})
+
+
+class NavWorker(QRunnable):
+    """后台测试 cookies 登录态，避免 CookieDialog 阻塞 GUI 线程。"""
+
+    def __init__(self, path: Path, tag: str):
+        super().__init__()
+        self.path = path
+        self.tag = tag
+        self.signals = Signals()
+
+    def run(self):
+        try:
+            nav = BiliClient(self.path).nav()
+        except Exception as exc:  # noqa: BLE001
+            nav = {"ok": False, "error": str(exc)}
+        self.signals.done.emit({"tag": self.tag, "nav": nav})
 
 
 class ResolveWorker(QRunnable):
@@ -479,6 +518,41 @@ class CookieDialog(QDialog):
             it.setData(Qt.UserRole, c["name"])
             self.list.addItem(it)
 
+    def _set_busy(self, busy: bool):
+        self.btn_test.setEnabled(not busy)
+        self.btn_save.setEnabled(not busy)
+
+    def _test_cookie_async(self, path: Path, tag: str):
+        self._set_busy(True)
+        self._pending_save_name = self.name.text().strip() if tag == "save" else ""
+        w = NavWorker(path, tag)
+        w.signals.done.connect(self._on_nav_done)
+        QThreadPool.globalInstance().start(w)
+
+    def _on_nav_done(self, result: dict):
+        self._set_busy(False)
+        tag = result.get("tag")
+        nav = result.get("nav") or {}
+        if tag == "test":
+            if nav.get("ok"):
+                QMessageBox.information(
+                    self, "测试结果",
+                    f"✅ 登录成功\n用户：{nav.get('uname')}\n大会员：{'是' if nav.get('vip') else '否'}")
+            else:
+                QMessageBox.warning(self, "测试结果", "❌ 未登录或 cookies 已过期")
+            return
+        # save：保存已完成，这里只负责提示验证结果
+        self.reload()
+        if nav.get("ok"):
+            self.name.clear()
+            self.text.clear()
+            QMessageBox.information(
+                self, "保存成功",
+                f"✅ 已保存并验证登录\n用户：{nav.get('uname')}\n"
+                f"大会员：{'是' if nav.get('vip') else '否'}")
+        else:
+            QMessageBox.warning(self, "已保存", "⚠️ 已保存，但未检测到登录态（可能已过期）")
+
     def on_test(self):
         it = self.list.currentItem()
         if not it:
@@ -488,13 +562,7 @@ class CookieDialog(QDialog):
         if not p:
             QMessageBox.warning(self, "错误", "找不到该 cookies 文件")
             return
-        nav = BiliClient(p).nav()
-        if nav.get("ok"):
-            QMessageBox.information(
-                self, "测试结果",
-                f"✅ 登录成功\n用户：{nav.get('uname')}\n大会员：{'是' if nav.get('vip') else '否'}")
-        else:
-            QMessageBox.warning(self, "测试结果", "❌ 未登录或 cookies 已过期")
+        self._test_cookie_async(p, "test")
 
     def on_del(self):
         it = self.list.currentItem()
@@ -535,17 +603,85 @@ class CookieDialog(QDialog):
         except OSError as exc:
             QMessageBox.critical(self, "保存失败", str(exc))
             return
-        nav = BiliClient(path).nav()
-        if nav.get("ok"):
-            QMessageBox.information(
-                self, "保存成功",
-                f"✅ 已保存并验证登录\n用户：{nav.get('uname')}\n"
-                f"大会员：{'是' if nav.get('vip') else '否'}")
-        else:
-            QMessageBox.warning(self, "已保存", "⚠️ 已保存，但未检测到登录态（可能已过期）")
-        self.name.clear()
+        self._test_cookie_async(path, "save")
         self.text.clear()
         self.reload()
+
+
+# ---------------------------------------------------------------- 下载历史
+class HistoryDialog(QDialog):
+    def __init__(self, manager, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.setWindowTitle("下载记录")
+        self.resize(860, 500)
+        lay = QVBoxLayout(self)
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["完成时间", "标题", "大小", "文件"])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setSelectionMode(QAbstractItemView.SingleSelection)
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.tbl.cellDoubleClicked.connect(lambda *_: self._open_selected())
+        lay.addWidget(self.tbl, 1)
+        row = QHBoxLayout()
+        btn_open = QPushButton("打开所在文件夹")
+        btn_open.clicked.connect(self._open_selected)
+        btn_clear = QPushButton("清空记录")
+        btn_clear.clicked.connect(self._clear)
+        row.addWidget(btn_open)
+        row.addWidget(btn_clear)
+        row.addStretch()
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(self.reject)
+        row.addWidget(bb)
+        lay.addLayout(row)
+        self.refresh()
+
+    def refresh(self):
+        rows = self.manager.get_history()
+        self.tbl.setRowCount(len(rows))
+        for r, rec in enumerate(rows):
+            ts = rec.get("finished") or 0
+            tstr = datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
+            self.tbl.setItem(r, 0, QTableWidgetItem(tstr))
+            it_title = QTableWidgetItem(rec.get("title") or "")
+            it_title.setData(Qt.UserRole, rec.get("filepath") or "")
+            self.tbl.setItem(r, 1, it_title)
+            self.tbl.setItem(r, 2, QTableWidgetItem(fmt_size(rec.get("size"))))
+            fp = rec.get("filepath") or ""
+            it_path = QTableWidgetItem(fp)
+            it_path.setToolTip(fp)
+            self.tbl.setItem(r, 3, it_path)
+
+    def _selected_path(self) -> str:
+        r = self.tbl.currentRow()
+        if r < 0:
+            return ""
+        it = self.tbl.item(r, 1)
+        return (it.data(Qt.UserRole) if it else "") or ""
+
+    def _open_selected(self):
+        fp = self._selected_path()
+        if not fp:
+            QMessageBox.information(self, "提示", "请先选中一条记录")
+            return
+        p = Path(fp)
+        target = p.parent if p.exists() else p.parent
+        if not target.exists():
+            QMessageBox.warning(self, "找不到文件", f"文件或目录不存在：\n{fp}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _clear(self):
+        if QMessageBox.question(self, "确认", "清空全部下载记录？（不会删除已下载的文件）") == QMessageBox.Yes:
+            self.manager.clear_history()
+            self.refresh()
 
 
 # ---------------------------------------------------------------- 主窗口
@@ -554,7 +690,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("BiliGet · B站下载器")
         self.resize(1400, 900)
-        self.setMinimumSize(980, 700)
+        self.setMinimumSize(980, 860)
 
         self.cfg = load_settings()
         self.pool = QThreadPool.globalInstance()
@@ -575,22 +711,47 @@ class MainWindow(QMainWindow):
         self._row_task_id: dict[int, str] = {}
         self._row_ids: list[str] = []
         self._env_seq = 0
+        self._prev_status: dict[str, str] = {}
+        self._first_tick = True
+        self._tray: QSystemTrayIcon | None = None
+        self._last_clip = QApplication.clipboard().text() if QApplication.clipboard() else ""
 
         self._build_ui()
+        self._restore_window_state()
         self._refresh_env()
+        self.setAcceptDrops(True)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(500)
         self._log_seq = 0
 
+        # 剪贴板监听：发现 B 站链接只在状态栏提示，不自动覆盖输入框
+        self._clip_timer = QTimer(self)
+        self._clip_timer.timeout.connect(self._check_clipboard)
+        self._clip_timer.start(1200)
+
+    def _restore_window_state(self):
+        geo = self.cfg.get("window_geometry")
+        if geo:
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(str(geo).encode("ascii")))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _save_window_state(self):
+        try:
+            self.cfg["window_geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        except Exception:  # noqa: BLE001
+            pass
+
     # ---------------- UI 构建 ----------------
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(14, 10, 14, 10)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 8, 12, 8)
+        root.setSpacing(8)
 
         # 顶栏
         top = QHBoxLayout()
@@ -622,12 +783,14 @@ class MainWindow(QMainWindow):
         # 解析区
         box_url = QGroupBox("① 解析地址（支持一次粘贴多个，每行一个）")
         lb = QVBoxLayout(box_url)
+        lb.setContentsMargins(8, 6, 8, 6)
+        lb.setSpacing(4)
         self.url = QPlainTextEdit()
         self.url.setPlaceholderText(
             "粘贴视频 / 收藏夹 / 合集 / UP主空间链接，或直接输入 BV 号\n"
-            "例：https://www.bilibili.com/video/BV1xx\n"
-            "　　https://space.bilibili.com/UID/favlist?fid=123")
-        self.url.setFixedHeight(76)
+            "例：https://www.bilibili.com/video/BV1xx　　https://space.bilibili.com/UID/favlist?fid=123")
+        self.url.setFixedHeight(60)
+        self.url.setAcceptDrops(True)
         lb.addWidget(self.url)
 
         r1 = QHBoxLayout()
@@ -637,6 +800,10 @@ class MainWindow(QMainWindow):
         self.btn_resolve.setMinimumWidth(92)
         self.btn_resolve.clicked.connect(self.on_resolve)
         r1.addWidget(self.btn_resolve)
+        self.btn_paste = QPushButton("粘贴剪贴板")
+        self.btn_paste.setProperty("role", "cell")
+        self.btn_paste.clicked.connect(self.on_paste_clipboard)
+        r1.addWidget(self.btn_paste)
         self.lbl_hint = QLabel("")
         self.lbl_hint.setProperty("role", "hint")
         r1.addWidget(self.lbl_hint, 1)
@@ -655,6 +822,8 @@ class MainWindow(QMainWindow):
         # 结果区
         box_res = QGroupBox("② 选择要下载的视频")
         vb = QVBoxLayout(box_res)
+        vb.setContentsMargins(8, 6, 8, 6)
+        vb.setSpacing(4)
         bar = QHBoxLayout()
         self.chk_all = QCheckBox("全选")
         self.chk_all.setTristate(True)
@@ -688,7 +857,7 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.tbl_items.itemChanged.connect(self.on_item_changed)
-        self.tbl_items.setMinimumHeight(120)
+        self.tbl_items.setMinimumHeight(72)
         self.tbl_items.setAlternatingRowColors(True)
         self.tbl_items.setShowGrid(False)
         vb.addWidget(self.tbl_items, 1)
@@ -697,6 +866,9 @@ class MainWindow(QMainWindow):
         # 选项区
         box_opt = QGroupBox("③ 下载选项")
         g = QGridLayout(box_opt)
+        g.setContentsMargins(8, 6, 8, 6)
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(5)
         g.addWidget(QLabel("视频编码"), 0, 0)
         self.cmb_codec = QComboBox()
         for k, v in CODECS.items():
@@ -739,16 +911,44 @@ class MainWindow(QMainWindow):
         self.chk_playlist = QCheckBox("多P 视频下载全部P")
         g.addWidget(self.chk_playlist, 2, 5, 1, 3)
 
+        optrow = QHBoxLayout()
+        optrow.setSpacing(10)
+        self.chk_skip_existing = QCheckBox("跳过已存在")
+        self.chk_skip_existing.setToolTip("目标目录里已有同名成品时直接跳过，不再重复下载")
+        optrow.addWidget(self.chk_skip_existing)
+        self.chk_archive = QCheckBox("记录下载存档")
+        self.chk_archive.setToolTip("按保存目录维护 .biliget-archive.txt，防止换队列后重复下载")
+        optrow.addWidget(self.chk_archive)
+        self.chk_subs = QCheckBox("嵌入字幕")
+        optrow.addWidget(self.chk_subs)
+        self.chk_thumb = QCheckBox("嵌入封面")
+        optrow.addWidget(self.chk_thumb)
+        self.chk_meta = QCheckBox("写入元数据")
+        optrow.addWidget(self.chk_meta)
+        self.chk_audio_only = QCheckBox("仅音频")
+        self.chk_audio_only.setToolTip("只保留音频，不下载视频画面（需要 ffmpeg）")
+        optrow.addWidget(self.chk_audio_only)
+        self.cmb_audio_fmt = QComboBox()
+        self.cmb_audio_fmt.addItem("M4A", "m4a")
+        self.cmb_audio_fmt.addItem("MP3", "mp3")
+        self.cmb_audio_fmt.setToolTip("仅音频时的输出格式")
+        self.cmb_audio_fmt.setEnabled(False)
+        optrow.addWidget(self.cmb_audio_fmt)
+        optrow.addStretch()
+        g.addLayout(optrow, 3, 0, 1, 8)
+
         self.btn_add = QPushButton("加入队列并开始下载")
         self.btn_add.setMinimumHeight(36)
         self.btn_add.setProperty("role", "primary")
         self.btn_add.clicked.connect(self.on_add)
-        g.addWidget(self.btn_add, 3, 0, 1, 8)
+        g.addWidget(self.btn_add, 4, 0, 1, 8)
         root.addWidget(box_opt)
 
         # 队列区
         box_q = QGroupBox("④ 下载队列")
         vq = QVBoxLayout(box_q)
+        vq.setContentsMargins(8, 6, 8, 6)
+        vq.setSpacing(4)
         qb = QHBoxLayout()
         qb.setSpacing(6)
 
@@ -764,8 +964,10 @@ class MainWindow(QMainWindow):
         self.btn_del_sel.clicked.connect(self.on_delete_selected)
         self.btn_del_all = QPushButton("删除全部")
         self.btn_del_all.clicked.connect(self.on_delete_all)
+        self.btn_history = QPushButton("下载记录")
+        self.btn_history.clicked.connect(self._open_history)
         for b in (self.btn_start, self.btn_pause, self.btn_retry,
-                  self.btn_clear, self.btn_del_sel, self.btn_del_all):
+                  self.btn_clear, self.btn_del_sel, self.btn_del_all, self.btn_history):
             b.setProperty("role", "cell")
             qb.addWidget(b)
         qb.addStretch()
@@ -835,13 +1037,13 @@ class MainWindow(QMainWindow):
         self.tbl_q.setShowGrid(False)
         self.tbl_q.verticalHeader().setDefaultSectionSize(30)
         vq.addWidget(self.tbl_q, 1)
-        self.tbl_q.setMinimumHeight(140)
+        self.tbl_q.setMinimumHeight(76)
         root.addWidget(box_q, 3)
 
         # 日志
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMinimumHeight(58)
+        self.log.setMinimumHeight(40)
         self.log.setProperty("role", "log")
         self.log.setPlaceholderText("运行日志…")
         root.addWidget(self.log, 0)
@@ -886,6 +1088,20 @@ class MainWindow(QMainWindow):
             else:
                 wdg.valueChanged.connect(self._save_autopause)
 
+        # 下载选项持久化
+        self.chk_skip_existing.setChecked(bool(c.get("skip_existing", True)))
+        self.chk_archive.setChecked(bool(c.get("archive", True)))
+        self.chk_subs.setChecked(bool(c.get("embed_subs", False)))
+        self.chk_thumb.setChecked(bool(c.get("embed_thumb", False)))
+        self.chk_meta.setChecked(bool(c.get("add_metadata", True)))
+        self.chk_audio_only.setChecked(bool(c.get("audio_only", False)))
+        ai = self.cmb_audio_fmt.findData(str(c.get("audio_format", "m4a")).lower())
+        self.cmb_audio_fmt.setCurrentIndex(max(0, ai))
+        self.cmb_audio_fmt.setEnabled(self.chk_audio_only.isChecked())
+        self.chk_audio_only.toggled.connect(self.cmb_audio_fmt.setEnabled)
+        self.ed_tpl.setText(str(c.get("filename_template") or "%(title).80B [%(id)s]"))
+        self.chk_playlist.setChecked(bool(c.get("playlist_all", False)))
+
     def _save_autopause(self, *_):
         self.cfg["auto_pause_low_speed"] = self.chk_autopause.isChecked()
         self.cfg["low_speed_kbps"] = self.spin_speed.value()
@@ -910,7 +1126,7 @@ class MainWindow(QMainWindow):
         self._env_seq = getattr(self, "_env_seq", 0) + 1
         seq = self._env_seq
         cookie = self.cmb_cookie.currentData() or ""
-        ff = "ffmpeg 就绪" if find_ffmpeg() != "ffmpeg" else "⚠ ffmpeg 未找到"
+        ff = "ffmpeg 就绪" if find_ffmpeg() else "⚠ ffmpeg 未找到"
         self.lbl_env.setStyleSheet(f"color:{TEXT_DIM};")
         self.lbl_env.setText(f"检测登录状态…　·　{ff}　·　Python {sys.version.split()[0]}")
         w = EnvWorker(cookie, seq)
@@ -923,7 +1139,7 @@ class MainWindow(QMainWindow):
         nav = result.get("nav") or {}
         login = (f"已登录 · {nav.get('uname')}" + ("（大会员）" if nav.get("vip") else "")
                  if nav.get("ok") else "未登录（最高 720P）")
-        ff = "ffmpeg 就绪" if find_ffmpeg() != "ffmpeg" else "⚠ ffmpeg 未找到"
+        ff = "ffmpeg 就绪" if find_ffmpeg() else "⚠ ffmpeg 未找到"
         self.lbl_env.setText(f"{login}　·　{ff}　·　Python {sys.version.split()[0]}")
         self.lbl_env.setStyleSheet(
             f"color:{SUCCESS};" if nav.get("ok") else f"color:{WARN};")
@@ -1324,6 +1540,20 @@ class MainWindow(QMainWindow):
                                     f"{chosen}\n\n这个目录也写不进去，请换一个。")
         return None
 
+    def _ensure_ffmpeg(self) -> bool:
+        """加入队列前检查 ffmpeg；缺失时明确告知影响并让用户决定。"""
+        if find_ffmpeg():
+            return True
+        r = QMessageBox.warning(
+            self, "未找到 ffmpeg",
+            "未检测到 ffmpeg。\n\n"
+            "B 站高清视频是音视频分离流，需要 ffmpeg 合并；"
+            "字幕/封面/元数据嵌入和「仅音频」也需要它。\n\n"
+            "请把 ffmpeg.exe 放到程序目录或加入 PATH。\n"
+            "仍要继续加入队列吗？（可能只有低清晰度可用或合并失败）",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return r == QMessageBox.Yes
+
     def on_add(self):
         if not self.items:
             QMessageBox.information(self, "提示", "请先解析链接")
@@ -1345,6 +1575,8 @@ class MainWindow(QMainWindow):
                 return
             outdir = fixed
         self._check_dir_state()
+        if not self._ensure_ffmpeg():
+            return
 
         cookie_name = self.cmb_cookie.currentData()
         cookie_path = None if cookie_name == "__none__" else resolve_cookie(cookie_name or "")
@@ -1403,16 +1635,27 @@ class MainWindow(QMainWindow):
             "download_dir": outdir,
             "filename_template": self.ed_tpl.text().strip() or "%(title).80B [%(id)s]",
             "cookie_path": str(cookie_path) if cookie_path else None,
-            "archive": True,
-            "skip_existing": True,
-            "embed_subs": False,
-            "embed_thumb": False,
-            "add_metadata": True,
+            "archive": self.chk_archive.isChecked(),
+            "skip_existing": self.chk_skip_existing.isChecked(),
+            "embed_subs": self.chk_subs.isChecked(),
+            "embed_thumb": self.chk_thumb.isChecked(),
+            "add_metadata": self.chk_meta.isChecked(),
+            "audio_only": self.chk_audio_only.isChecked(),
+            "audio_format": self.cmb_audio_fmt.currentData() or "m4a",
         }
         self.cfg.update({
             "codec": options["codec"], "quality": options["quality"],
             "concurrency": options["concurrency"], "download_dir": outdir,
             "cookie": cookie_name if cookie_name != "__none__" else "",
+            "filename_template": options["filename_template"],
+            "archive": options["archive"],
+            "skip_existing": options["skip_existing"],
+            "embed_subs": options["embed_subs"],
+            "embed_thumb": options["embed_thumb"],
+            "add_metadata": options["add_metadata"],
+            "audio_only": options["audio_only"],
+            "audio_format": options["audio_format"],
+            "playlist_all": allp,
         })
         save_settings(self.cfg)
 
@@ -1432,14 +1675,22 @@ class MainWindow(QMainWindow):
 
     # ---------------- 队列：全局控制 ----------------
     def on_start_all(self):
+        n = self.manager.resume_paused()
         self.manager.start()
         self._tick()
-        self.statusBar().showMessage("队列已开始", 2500)
+        msg = f"队列已开始（恢复 {n} 个暂停任务）" if n else "队列已开始"
+        self.statusBar().showMessage(msg, 2500)
 
     def on_pause_all(self):
+        # 真正的暂停全部：停止派发并把正在下载的任务也暂停（保留 .part 断点）
         self.manager.pause()
+        ids = self.manager.snapshot_ids()
+        snap = {t["id"]: t.get("status") for t in (self.manager.snapshot().get("tasks") or [])}
+        for tid in ids:
+            if snap.get(tid) == "running":
+                self.manager.pause_task(tid)
         self._tick()
-        self.statusBar().showMessage("队列已暂停（正在下载的任务会继续完成）", 3000)
+        self.statusBar().showMessage("全部任务已暂停（可点「开始全部」继续）", 3000)
 
     def on_retry_failed(self):
         n = self.manager.retry_failed()
@@ -1497,8 +1748,10 @@ class MainWindow(QMainWindow):
         if not ids:
             return
         menu = QMenu(self)
+        act_toggle = menu.addAction("暂停 / 继续")
         act_cancel = menu.addAction("取消下载")
-        act_retry = menu.addAction("重新下载")
+        act_retry = menu.addAction("重新下载（覆盖）")
+        act_open = menu.addAction("打开所在文件夹")
         menu.addSeparator()
         act_up = menu.addAction("上移")
         act_down = menu.addAction("下移")
@@ -1507,17 +1760,30 @@ class MainWindow(QMainWindow):
         chosen = menu.exec(self.tbl_q.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if chosen is act_cancel:
+        if chosen is act_toggle:
+            snap = {t["id"]: t for t in (self.manager.snapshot().get("tasks") or [])}
+            for tid in ids:
+                t = snap.get(tid) or {}
+                st = t.get("status")
+                if st in ("running", "queued"):
+                    self.manager.pause_task(tid)
+                elif st == "paused":
+                    self.manager.resume_task(tid)
+        elif chosen is act_cancel:
             for tid in ids:
                 self.manager.cancel(tid)
         elif chosen is act_retry:
             blocked = 0
             for tid in ids:
-                if not self.manager.retry(tid):
+                # 重新下载必须 force=True，否则会被跳过已存在/下载存档直接挡掉
+                if not self.manager.retry(tid, force=True):
                     blocked += 1
             if blocked:
                 self.statusBar().showMessage(
                     f"{blocked} 个任务正在下载中，请先取消再重试", 4000)
+        elif chosen is act_open:
+            for tid in ids[:1]:
+                self._open_task_folder(tid)
         elif chosen is act_del:
             for tid in ids:
                 self.manager.remove(tid)
@@ -1530,9 +1796,51 @@ class MainWindow(QMainWindow):
         self._tick()
 
     # ---------------- 队列渲染 ----------------
+    def _notify_transitions(self, tasks: list[dict]):
+        done_now = 0
+        new_prev: dict[str, str] = {}
+        for t in tasks:
+            tid = t["id"]
+            st = t.get("status") or ""
+            old = self._prev_status.get(tid)
+            if not self._first_tick and old is not None and old != "done" and st == "done":
+                done_now += 1
+            new_prev[tid] = st
+        self._prev_status = new_prev
+        if self._first_tick:
+            self._first_tick = False
+            return
+        if done_now:
+            QApplication.beep()
+            self.statusBar().showMessage(f"下载完成：{done_now} 个任务", 5000)
+            if not self.isActiveWindow():
+                QApplication.alert(self, 3000)
+                self._show_tray_message("BiliGet 下载完成", f"{done_now} 个任务已下载完成")
+
+    def _show_tray_message(self, title: str, msg: str):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        if self._tray is None:
+            icon = self.windowIcon()
+            if icon.isNull():
+                icon = self.style().standardIcon(QStyle.SP_ComputerIcon)
+            self._tray = QSystemTrayIcon(icon, self)
+            self._tray.setToolTip("BiliGet")
+            self._tray.activated.connect(self._on_tray_activated)
+            self._tray.show()
+        self._tray.showMessage(title, msg, QSystemTrayIcon.Information, 4000)
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
     def _tick(self):
         snap = self.manager.snapshot()
-        self.render_queue(snap.get("tasks") or [], snap)
+        tasks = snap.get("tasks") or []
+        self._notify_transitions(tasks)
+        self.render_queue(tasks, snap)
 
     def render_queue(self, tasks: list[dict], snap: dict):
         """增量渲染：行数不变时只更新内容，避免每次重建导致按钮丢失/闪动。"""
@@ -1564,7 +1872,7 @@ class MainWindow(QMainWindow):
         self.lbl_stats.setText(
             f"共 {st.get('total', 0)}　完成 {st.get('done', 0)}　"
             f"下载中 {st.get('running', 0)}　排队 {st.get('queued', 0)}　"
-            f"失败 {st.get('failed', 0)}　·　"
+            f"暂停 {st.get('paused', 0)}　失败 {st.get('failed', 0)}　·　"
             f"总速度 {fmt_size(speed)}/s　·　{state}")
         self.btn_start.setEnabled(not snap.get("running"))
         self.btn_pause.setEnabled(bool(snap.get("running")))
@@ -1614,31 +1922,69 @@ class MainWindow(QMainWindow):
         h.setContentsMargins(2, 1, 2, 1)
         h.setSpacing(3)
         h.setAlignment(Qt.AlignCenter)
+        b_primary = QPushButton("暂停")
+        b_primary.setFixedWidth(46)
+        b_primary.setProperty("role", "cell")
+        b_primary.clicked.connect(lambda _=False, x=tid: self._row_primary_action(x))
         b_cancel = QPushButton("取消")
         b_cancel.setFixedWidth(46)
         b_cancel.setProperty("role", "cell")
-        b_cancel.clicked.connect(lambda _=False, x=tid: self._row_action("cancel", x))
-        b_retry = QPushButton("重试")
-        b_retry.setFixedWidth(46)
-        b_retry.setProperty("role", "cell")
-        b_retry.clicked.connect(lambda _=False, x=tid: self._row_action("retry", x))
+        b_cancel.clicked.connect(lambda _=False, x=tid: self._row_cancel_action(x))
+        h.addWidget(b_primary)
         h.addWidget(b_cancel)
-        h.addWidget(b_retry)
+        w._b1 = b_primary  # type: ignore[attr-defined]
+        w._b2 = b_cancel   # type: ignore[attr-defined]
         self.tbl_q.setCellWidget(r, COL_ACT, w)
 
-    def _row_action(self, action: str, tid: str):
-        if action == "cancel":
-            self.manager.cancel(tid)
-        elif action == "retry":
-            if not self.manager.retry(tid):
-                self.statusBar().showMessage("任务正在下载中，请先取消再重试", 3000)
+    def _row_status(self, tid: str) -> str:
+        with self.manager.lock:
+            t = self.manager.tasks.get(tid)
+            return t.status if t else ""
+
+    def _row_primary_action(self, tid: str):
+        st = self._row_status(tid)
+        if st in ("running", "queued"):
+            self.manager.pause_task(tid)
+        elif st == "paused":
+            self.manager.resume_task(tid)
+        elif st in ("done", "skipped"):
+            self.manager.retry(tid, force=True)
+        elif st in ("failed", "canceled"):
+            self.manager.retry(tid)
         self._tick()
+
+    def _row_cancel_action(self, tid: str):
+        self.manager.cancel(tid)
+        self._tick()
+
+    def _open_task_folder(self, tid: str):
+        snap = self.manager.snapshot()
+        t = next((x for x in (snap.get("tasks") or []) if x.get("id") == tid), None)
+        if not t:
+            return
+        target: Path | None = None
+        fp = t.get("filepath") or ""
+        if fp and Path(fp).exists():
+            target = Path(fp).parent
+        else:
+            opts = t.get("options") or {}
+            d = opts.get("download_dir") or ""
+            if d:
+                target = Path(d)
+                sub = t.get("sub") or ""
+                if sub and (target / sub).exists():
+                    target = target / sub
+        if not target or not target.exists():
+            self.statusBar().showMessage("找不到该任务的文件或保存目录", 3000)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def _update_row(self, r: int, t: dict):
         status = t.get("status")
         label = t.get("status_label") or status
         color = {"running": PRIMARY, "done": SUCCESS, "failed": DANGER,
-                 "canceled": TEXT_DIM, "skipped": TEXT_DIM, "queued": "#5A6B85"}.get(status, TEXT)
+                 "paused": WARN, "canceled": TEXT_DIM, "skipped": TEXT_DIM,
+                 "queued": "#5A6B85"}.get(status, TEXT)
         it = self.tbl_q.item(r, COL_STATUS)
         if it:
             it.setText(label)
@@ -1680,6 +2026,20 @@ class MainWindow(QMainWindow):
                            if (t.get("total") or 0) > 0 else "--")
                 sz.setToolTip("")
 
+        w = self.tbl_q.cellWidget(r, COL_ACT)
+        if w is not None and hasattr(w, "_b1"):
+            b1 = w._b1
+            b2 = w._b2
+            if status in ("running", "queued"):
+                b1.setText("暂停")
+            elif status == "paused":
+                b1.setText("继续")
+            elif status in ("done", "skipped"):
+                b1.setText("重下")
+            else:
+                b1.setText("重试")
+            b2.setEnabled(status in ("running", "queued", "paused"))
+
     def _flush_logs(self):
         r2 = self.manager.logs_since(self._log_seq)
         if r2["items"]:
@@ -1688,6 +2048,65 @@ class MainWindow(QMainWindow):
                 self.log.appendPlainText(x["msg"])
             sb = self.log.verticalScrollBar()
             sb.setValue(sb.maximum())
+
+    # ---------------- 剪贴板 / 拖拽 / 历史记录 ----------------
+    def _append_url_text(self, text: str):
+        text = (text or "").strip()
+        if not text:
+            return
+        cur = self.url.toPlainText().strip()
+        if text in cur:
+            return
+        self.url.setPlainText(f"{cur}\n{text}" if cur else text)
+
+    def on_paste_clipboard(self):
+        cb = QApplication.clipboard()
+        text = cb.text().strip() if cb else ""
+        if not text:
+            self.statusBar().showMessage("剪贴板为空", 2500)
+            return
+        self._append_url_text(text)
+        self._last_clip = text
+        self.statusBar().showMessage("已从剪贴板粘贴", 2500)
+
+    def _check_clipboard(self):
+        cb = QApplication.clipboard()
+        if not cb:
+            return
+        txt = cb.text().strip()
+        if not txt or txt == self._last_clip:
+            return
+        self._last_clip = txt
+        if len(txt) > 2000:
+            return
+        import re
+        if ("bilibili.com" in txt or "b23.tv" in txt
+                or re.search(r"BV[0-9A-Za-z]{10}", txt)):
+            self.statusBar().showMessage("剪贴板检测到 B 站链接，可点「粘贴剪贴板」", 4000)
+
+    def dragEnterEvent(self, event):
+        md = event.mimeData()
+        if md.hasUrls() or md.hasText():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        md = event.mimeData()
+        text = ""
+        if md.hasUrls():
+            text = "\n".join(u.toString() for u in md.urls())
+        if not text and md.hasText():
+            text = md.text()
+        if text.strip():
+            self._append_url_text(text)
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
+
+    def _open_history(self):
+        dlg = HistoryDialog(self.manager, self)
+        dlg.exec()
 
     def closeEvent(self, ev):
         running = sum(1 for t in self.manager.snapshot().get("tasks", [])
@@ -1701,6 +2120,8 @@ class MainWindow(QMainWindow):
                 return
             # 必须真正结束 yt-dlp / ffmpeg 子进程，否则退出后它们会变成孤儿继续写文件
             self.manager.pause_and_stop_children()
+        self._save_window_state()
+        save_settings(self.cfg)
         self.manager._save_at = 0
         self.manager._maybe_save()
         ev.accept()

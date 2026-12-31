@@ -36,8 +36,8 @@ CODECS = {
 }
 
 STATUS_LABEL = {
-    "queued": "排队中", "running": "下载中", "done": "已完成",
-    "failed": "失败", "canceled": "已取消", "skipped": "已存在",
+    "queued": "排队中", "running": "下载中", "paused": "已暂停",
+    "done": "已完成", "failed": "失败", "canceled": "已取消", "skipped": "已存在",
 }
 
 
@@ -85,6 +85,8 @@ class Task:
     playlist: bool = False
     entries: int = 0
     cur_index: int = 0
+    # 右键「重新下载」时为 True：绕过跳过已存在/下载存档并强制覆盖旧文件
+    force: bool = False
     # 内部进度累加器
     _acc: int = 0
     _cur_total: int = 0
@@ -127,6 +129,9 @@ class DownloadManager:
         self._log_seq = 0
         self._save_at = 0.0
         self._save_lock = threading.Lock()
+        self._history_lock = threading.Lock()
+        self.history: list[dict] = []
+        self._load_history()
 
         # 低速自动暂停
         self._watchdog: threading.Thread | None = None
@@ -315,7 +320,62 @@ class DownloadManager:
         with self.lock:
             self.running = False
             self.cond.notify_all()
-        self.log("队列已暂停（进行中的任务会继续完成）")
+        self.log("队列调度已暂停（进行中的任务会继续完成）")
+
+    def pause_task(self, task_id: str) -> bool:
+        """暂停单个任务：排队中的直接改为已暂停，正在下载的终止进程并保留断点。"""
+        proc = None
+        title = ""
+        with self.lock:
+            t = self.tasks.get(task_id)
+            if not t or t.status not in ("running", "queued"):
+                return False
+            title = t.title
+            was_running = t.status == "running"
+            t.status = "paused"
+            t.speed = 0.0
+            t.eta = 0
+            t.finished = 0.0
+            if was_running:
+                proc = self.procs.get(task_id)
+            self._bump()
+        if proc:
+            self._kill(proc)
+        self.log(f"已暂停：{title}")
+        return True
+
+    def resume_task(self, task_id: str, autostart: bool = True) -> bool:
+        """继续一个已暂停的任务（保留当前进度显示，yt-dlp 从 .part 续传）。"""
+        with self.lock:
+            t = self.tasks.get(task_id)
+            if not t or t.status != "paused":
+                return False
+            t.status = "queued"
+            t.speed = 0.0
+            t.eta = 0
+            t.finished = 0.0
+            t._requeued = False
+            self._bump()
+        if autostart:
+            self.start()
+        self.log(f"继续下载：{t.title}")
+        return True
+
+    def resume_paused(self) -> int:
+        """把所有「已暂停」任务放回排队（供「开始全部」调用）。"""
+        n = 0
+        with self.lock:
+            for t in self.tasks.values():
+                if t.status == "paused":
+                    t.status = "queued"
+                    t.speed = 0.0
+                    t.eta = 0
+                    t.finished = 0.0
+                    t._requeued = False
+                    n += 1
+            if n:
+                self._bump()
+        return n
 
     def pause_and_stop_children(self) -> None:
         """退出程序时调用：暂停队列并终止所有正在运行的 yt-dlp 子进程。
@@ -353,9 +413,10 @@ class DownloadManager:
             self._kill(proc)
         self.log(f"已取消：{t.title if t else task_id}")
 
-    def retry(self, task_id: str) -> bool:
-        """重新排队一个失败/完成的任务。运行中的任务必须先取消，不能直接重试，
-        否则旧进程还在写同一个文件，新进程又起来会冲突。返回是否成功。"""
+    def retry(self, task_id: str, force: bool = False) -> bool:
+        """重新排队一个失败/完成/暂停的任务。运行中的任务必须先取消，不能直接重试，
+        否则旧进程还在写同一个文件，新进程又起来会冲突。
+        force=True 用于右键「重新下载」：绕过跳过已存在/下载存档并覆盖旧文件。"""
         with self.lock:
             t = self.tasks.get(task_id)
             if not t:
@@ -363,6 +424,7 @@ class DownloadManager:
             if t.status == "running":
                 return False
             t.status = "queued"
+            t.force = bool(force)
             t.progress = 0.0
             t.error = ""
             t.speed = 0.0
@@ -385,7 +447,7 @@ class DownloadManager:
         proc = None
         with self.lock:
             t = self.tasks.pop(task_id, None)
-            if t and t.status in ("running", "queued"):
+            if t and t.status in ("running", "queued", "paused"):
                 t.status = "canceled"
             if t and t.status == "canceled":
                 proc = self.procs.get(task_id)
@@ -496,6 +558,7 @@ class DownloadManager:
                     "failed": counts.get("failed", 0),
                     "queued": counts.get("queued", 0),
                     "running": counts.get("running", 0),
+                    "paused": counts.get("paused", 0),
                     "bytes": sum(t.total for t in done),
                     "speed_total": sum(t.speed for t in self.tasks.values()
                                        if t.status == "running"),
@@ -512,7 +575,7 @@ class DownloadManager:
                 return
             self._save_at = now
             data = [t.public() for t in self.tasks.values()
-                    if t.status in ("queued", "running", "failed")]
+                    if t.status in ("queued", "running", "failed", "paused")]
         with self._save_lock:
             p = self.data_dir / "queue.json"
             try:
@@ -544,12 +607,13 @@ class DownloadManager:
                     playlist=bool(r.get("playlist", False)),
                     entries=int(r.get("entries") or 0),
                 )
-                # 上次运行时正在下载的任务恢复为排队；失败的保留失败状态与错误信息
+                # 上次运行时正在下载的任务恢复为排队；失败、已暂停保留原状态
                 status = r.get("status")
-                if status == "failed":
-                    t.status = "failed"
+                if status in ("failed", "paused"):
+                    t.status = status
                 else:
                     t.status = "queued"
+                t.force = bool(r.get("force", False))
                 t.error = r.get("error") or ""
                 try:
                     t.progress = float(r.get("progress") or 0)
@@ -562,6 +626,52 @@ class DownloadManager:
                 self.tasks[t.id] = t
                 n += 1
         return n
+
+    # ---------------- 下载历史 ----------------
+    def _load_history(self) -> None:
+        p = self.data_dir / "history.json"
+        try:
+            if p.exists():
+                rows = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(rows, list):
+                    self.history = rows
+        except (OSError, json.JSONDecodeError):
+            self.history = []
+
+    def _record_history(self, task: Task) -> None:
+        rec = {
+            "title": task.title,
+            "bvid": task.bvid,
+            "page": task.page,
+            "url": task.url,
+            "filepath": task.filepath,
+            "size": task.total or task.got,
+            "finished": task.finished or time.time(),
+            "sub": task.sub,
+        }
+        with self._history_lock:
+            self.history.append(rec)
+            if len(self.history) > 500:
+                self.history = self.history[-500:]
+            try:
+                tmp = self.data_dir / "history.json.tmp"
+                tmp.write_text(json.dumps(self.history, ensure_ascii=False, indent=1),
+                               encoding="utf-8")
+                os.replace(tmp, self.data_dir / "history.json")
+            except OSError:
+                pass
+
+    def get_history(self) -> list[dict]:
+        with self._history_lock:
+            return list(reversed(self.history))
+
+    def clear_history(self) -> None:
+        with self._history_lock:
+            self.history = []
+            try:
+                (self.data_dir / "history.json").unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # ---------------- 工作线程 ----------------
     def _ensure_workers(self) -> None:
@@ -604,9 +714,10 @@ class DownloadManager:
                 self._run(task, token)
             except Exception as exc:  # noqa: BLE001
                 with self.lock:
-                    task.status = "failed"
-                    task.error = f"内部错误：{exc}"
-                    task.finished = time.time()
+                    if task.status != "paused":
+                        task.status = "failed"
+                        task.error = f"内部错误：{exc}"
+                        task.finished = time.time()
                     self._bump()
             finally:
                 with self.lock:
@@ -630,7 +741,7 @@ class DownloadManager:
         if task.bvid:
             _cleanup_fragments(outdir, task.bvid, task.page)
 
-        if cfg.get("skip_existing", True) and task.bvid and not task.playlist:
+        if cfg.get("skip_existing", True) and task.bvid and not task.playlist and not task.force:
             found = _find_existing(outdir, task.bvid, task.page)
             if not found:
                 # 目录结构可能变过（例如之前直接下在主目录、现在按合集分子目录），
@@ -660,7 +771,7 @@ class DownloadManager:
         # 或者低速冷却已经把它放回队列。此时不能让进程继续跑，必须立即终止。
         with self.lock:
             abort = (bool(task._requeued)
-                     or task.status == "canceled"
+                     or task.status in ("canceled", "paused")
                      or task.id not in self.tasks)
             if not abort:
                 self.procs[task.id] = proc
@@ -727,7 +838,11 @@ class DownloadManager:
                 task._requeued = False
                 return
             canceled = task.status == "canceled" or task.id not in self.tasks
-        if canceled:
+            paused = task.status == "paused"
+            if paused:
+                task.speed = 0.0
+                task.eta = 0
+        if canceled or paused:
             return
         if rc == 0:
             # 校验：真的落盘了才算完成（归档跳过时会返回 0 但没文件）
@@ -768,6 +883,7 @@ class DownloadManager:
                 task.eta = 0
                 task.finished = time.time()
                 self._bump()
+            self._record_history(task)
             self.log(f"完成：{task.title}")
         else:
             err = " | ".join(list(tail)[-4:])[:600] or f"退出码 {rc}"
@@ -835,11 +951,25 @@ class DownloadManager:
             self._bump()
 
     # ---------------- 命令行 ----------------
+    def _ytdlp_prefix(self) -> list[str]:
+        """构造启动 yt-dlp 的命令前缀。
+
+        源码运行时是 `python -m yt_dlp`；PyInstaller 冻结后 sys.executable 是
+        程序自身，必须走隐藏入口 `--run-ytdlp`（由 bili_gui.py 转发给 yt_dlp）。
+        """
+        if getattr(sys, "frozen", False):
+            return [self.python, "--run-ytdlp"]
+        return [self.python, "-m", "yt_dlp"]
+
     def _build_cmd(self, task: Task, cfg: dict, outdir: Path) -> list[str]:
-        fmt = build_format(cfg.get("codec") or "auto", cfg.get("quality") or "1080p")
+        audio_only = bool(cfg.get("audio_only"))
+        if audio_only:
+            fmt = "ba[ext=m4a]/ba/b"
+        else:
+            fmt = build_format(cfg.get("codec") or "auto", cfg.get("quality") or "1080p")
         name_tpl = cfg.get("filename_template") or "%(title).80B [%(id)s]"
         cmd = [
-            self.python, "-m", "yt_dlp",
+            *self._ytdlp_prefix(),
             "--ignore-config", "--no-warnings", "--no-color", "--newline",
             "--progress", "--windows-filenames", "--trim-filenames", "160",
             "--progress-template",
@@ -848,9 +978,7 @@ class DownloadManager:
             "|%(info.format_id)s",
             "--print", "after_move:__F__|%(filepath)s",
             "--print", "before_dl:__T__|%(playlist_index)s|%(n_entries)s|%(title)s",
-            "--ffmpeg-location", self.ffmpeg,
             "--format", fmt,
-            "--merge-output-format", "mp4",
             "--retries", str(cfg.get("retries") or 10),
             "--fragment-retries", "10",
             "--retry-sleep", "exp=1:20",
@@ -862,9 +990,21 @@ class DownloadManager:
             "-P", f"home:{outdir}",
             "-o", name_tpl + ".%(ext)s",
         ]
+        if self.ffmpeg:
+            cmd += ["--ffmpeg-location", self.ffmpeg]
+        if audio_only:
+            afmt = (cfg.get("audio_format") or "m4a").lower()
+            if afmt not in ("m4a", "mp3"):
+                afmt = "m4a"
+            cmd += ["-x", "--audio-format", afmt, "--audio-quality", "0"]
+        else:
+            cmd += ["--merge-output-format", "mp4"]
+        if task.force:
+            # 强制重新下载：必须覆盖旧成品文件，且不能命中下载存档
+            cmd.append("--force-overwrites")
         if not task.playlist:
             cmd.append("--no-playlist")
-        if cfg.get("archive"):
+        if cfg.get("archive") and not task.force:
             # 归档按下载目录隔离：否则换了目录后，yt-dlp 会因为"已记录"直接跳过，
             # 任务显示完成但目标位置根本没有文件。
             archive_dir = Path(cfg.get("download_dir") or self.data_dir)
