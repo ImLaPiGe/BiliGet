@@ -1,5 +1,6 @@
 param(
     [switch]$Console,
+    [switch]$QuickStart,
     [string]$FfmpegDir = ""
 )
 $ErrorActionPreference = "Stop"
@@ -44,8 +45,9 @@ if (-not (Test-Path -LiteralPath $ffprobe)) { throw "ffprobe.exe not found: $ffp
 Write-Host ("Bundling FFmpeg: {0}" -f $ffmpeg)
 
 & $py -m pip install --disable-pip-version-check -q -r requirements.txt pyinstaller
+$bundleFlag = if ($QuickStart) { "--onedir" } else { "--onefile" }
 $pyiArgs = @(
-    "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
+    "-m", "PyInstaller", "--noconfirm", "--clean", $bundleFlag,
     "--name", "BiliGet",
     "--collect-all", "yt_dlp",
     "--hidden-import", "yt_dlp",
@@ -53,10 +55,28 @@ $pyiArgs = @(
     "--add-binary", "$ffmpeg;.",
     "--add-binary", "$ffprobe;."
 )
+if ($QuickStart) {
+    $pyiArgs += @("--distpath", (Join-Path $here "dist\quick"))
+}
 if (-not $Console) {
     $pyiArgs += "--windowed"
 }
 $pyiArgs += "bili_gui.py"
 & $py @pyiArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "Build OK: $here\dist\BiliGet.exe (FFmpeg bundled)"
+if ($QuickStart) {
+    $quickSrc = Join-Path $here "dist\quick\BiliGet"
+    $quickOut = Join-Path $here "dist\BiliGet-QuickStart"
+    if (-not (Test-Path -LiteralPath $quickSrc)) { throw "QuickStart build output not found: $quickSrc" }
+    if (Test-Path -LiteralPath $quickOut) { Remove-Item -LiteralPath $quickOut -Recurse -Force }
+    Move-Item -LiteralPath $quickSrc -Destination $quickOut
+    $zipOut = Join-Path $here "dist\BiliGet-QuickStart.zip"
+    if (Test-Path -LiteralPath $zipOut) { Remove-Item -LiteralPath $zipOut -Force }
+    Compress-Archive -LiteralPath $quickOut -DestinationPath $zipOut -CompressionLevel Optimal
+    $quickParent = Join-Path $here "dist\quick"
+    if (Test-Path -LiteralPath $quickParent) { Remove-Item -LiteralPath $quickParent -Recurse -Force }
+    Write-Host "Build OK: $quickOut\BiliGet.exe"
+    Write-Host "Zip OK: $zipOut"
+} else {
+    Write-Host "Build OK: $here\dist\BiliGet.exe (FFmpeg bundled)"
+}
