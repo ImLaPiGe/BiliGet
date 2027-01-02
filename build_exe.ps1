@@ -51,6 +51,9 @@ $pyiArgs = @(
     "--name", "BiliGet",
     "--collect-all", "yt_dlp",
     "--hidden-import", "yt_dlp",
+    "--hidden-import", "cli",
+    "--hidden-import", "core.bili_api",
+    "--hidden-import", "core.downloader",
     "--exclude-module", "tkinter",
     "--add-binary", "$ffmpeg;.",
     "--add-binary", "$ffprobe;."

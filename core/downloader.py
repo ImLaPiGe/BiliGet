@@ -171,6 +171,7 @@ class DownloadManager:
                     cover=it.get("cover") or "",
                     playlist=bool(it.get("playlist", False)),
                     entries=int(it.get("entries") or 0),
+                    force=bool(it.get("force", False)),
                 )
                 t.options = dict(options)  # type: ignore[attr-defined]
                 self.tasks[t.id] = t

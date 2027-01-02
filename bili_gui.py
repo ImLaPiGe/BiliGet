@@ -12,6 +12,33 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+
+def _early_main(argv: list[str]) -> int | None:
+    """在导入 Qt 之前处理无界面入口（CLI / yt-dlp 子进程），避免白白加载 GUI。"""
+    if not argv:
+        return None
+    if argv[0] == "--run-ytdlp":
+        # yt_dlp.main(argv) 的 argv 不含程序名（parseOpts 直接当作命令行参数），
+        # 传 ["yt-dlp", ...] 会让 yt-dlp 把 "yt-dlp" 当成一个 URL 报错（冻结版下载失败）。
+        # 同时冻结版窗口程序在管道下默认可能用本地编码，这里统一成 UTF-8 与父进程对齐。
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:  # noqa: BLE001
+                    pass
+        import yt_dlp  # noqa: PLC0415
+        return yt_dlp.main(argv[1:])
+    from cli import main as cli_main  # noqa: PLC0415
+    return cli_main(argv[1:] if argv[0] == "cli" else argv)
+
+
+if __name__ == "__main__":
+    _early_rc = _early_main(sys.argv[1:])
+    if _early_rc is not None:
+        raise SystemExit(_early_rc)
+
+
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter,  # noqa: E402
                            QPalette, QPixmap)
@@ -80,9 +107,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # 冻结版（exe）里 sys.executable 是程序自身：下载器通过这个隐藏入口
-    # 把 yt-dlp 当子进程调用，避免重新拉起 GUI。
-    if len(sys.argv) > 1 and sys.argv[1] == "--run-ytdlp":
-        import yt_dlp  # noqa: PLC0415
-        raise SystemExit(yt_dlp.main(["yt-dlp", *sys.argv[2:]]))
     raise SystemExit(main())
